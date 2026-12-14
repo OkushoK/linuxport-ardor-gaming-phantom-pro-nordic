@@ -4,8 +4,27 @@
 #include <algorithm>
 #include <cstring>
 #include <cwchar>
-#include <hidsdi.h>
-#include <setupapi.h>
+#include <chrono>
+#include <thread>
+#include <fstream>
+#include <unistd.h>
+#include <set>
+#include <iostream>
+#include <cerrno>
+#include <fcntl.h>
+
+using USHORT = uint16_t;
+using ULONGLONG = uint64_t;
+constexpr uint32_t RGB(unsigned r,unsigned g,unsigned b){return r|(g<<8)|(b<<16);}
+constexpr uint8_t GetRValue(uint32_t c){return c;}
+constexpr uint8_t GetGValue(uint32_t c){return c>>8;}
+constexpr uint8_t GetBValue(uint32_t c){return c>>16;}
+static void Sleep(unsigned ms){std::this_thread::sleep_for(std::chrono::milliseconds(ms));}
+static uint64_t GetTickCount64(){
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+template<size_t N> void strcpy_s(char (&out)[N],const char* in){std::snprintf(out,N,"%s",in);}
 
 namespace mouse {
 namespace {
@@ -250,45 +269,18 @@ int retainedStage(const StageSources& sources, int count, int active, int fallba
     return mapped;
 }
 
-struct File {
-    HANDLE handle{INVALID_HANDLE_VALUE};
-    ~File() { close(); }
-    void close() {
-        if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
-        handle = INVALID_HANDLE_VALUE;
-    }
-};
-
-bool loadBackup(const wchar_t* path, Image& image) {
-    File file{CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                          FILE_ATTRIBUTE_NORMAL, nullptr)};
-    if (file.handle == INVALID_HANDLE_VALUE) return false;
-    LARGE_INTEGER size{};
-    DWORD got{};
-    return GetFileSizeEx(file.handle, &size) && size.QuadPart == static_cast<LONGLONG>(image.size()) &&
-        ReadFile(file.handle, image.data(), static_cast<DWORD>(image.size()), &got, nullptr) &&
-        got == image.size();
+bool loadBackup(const std::string& path, Image& image) {
+    std::ifstream in(path, std::ios::binary);
+    return in.read(reinterpret_cast<char*>(image.data()),image.size()) && in.peek()==EOF && !in.bad();
 }
-
-bool saveBackup(const wchar_t* path, const Image& image) {
-    wchar_t directory[MAX_PATH]{};
-    wchar_t temporary[MAX_PATH]{};
-    wchar_t* name{};
-    const DWORD length = GetFullPathNameW(path, MAX_PATH, directory, &name);
-    if (!length || length >= MAX_PATH || !name) return false;
-    *name = L'\0';
-    if (!GetTempFileNameW(directory, L"ard", 0, temporary)) return false;
-    File file{CreateFileW(temporary, GENERIC_WRITE, 0, nullptr, TRUNCATE_EXISTING,
-                          FILE_ATTRIBUTE_NORMAL, nullptr)};
-    DWORD got{};
-    const bool ready = file.handle != INVALID_HANDLE_VALUE &&
-        WriteFile(file.handle, image.data(), static_cast<DWORD>(image.size()), &got, nullptr) &&
-        got == image.size() && FlushFileBuffers(file.handle);
-    file.close();
-    const bool saved = ready &&
-        MoveFileExW(temporary, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
-    if (!saved) DeleteFileW(temporary);
-    return saved;
+bool saveBackup(const std::string& path, const Image& image) {
+    auto tmp=path+".XXXXXX";
+    int fd=mkstemp(tmp.data());
+    if(fd<0) return false;
+    bool ok=::write(fd,image.data(),image.size())==ssize_t(image.size()) && fsync(fd)==0;
+    if(close(fd)==0 && ok && rename(tmp.c_str(),path.c_str())==0) return true;
+    unlink(tmp.c_str());
+    return false;
 }
 
 constexpr COLORREF fallbackColors[] = {
@@ -330,7 +322,7 @@ bool Settings::operator==(const Settings& other) const {
         ledMode == other.ledMode && ledSpeed == other.ledSpeed && ledBrightness == other.ledBrightness &&
         dpiEffect == other.dpiEffect && ledColor == other.ledColor &&
         longRangeMode == other.longRangeMode && dongleLedMode == other.dongleLedMode &&
-        buttons == other.buttons && macros == other.macros &&
+        dongleLedColors == other.dongleLedColors && buttons == other.buttons && macros == other.macros &&
         std::equal(dpi.begin(), dpi.begin() + count, other.dpi.begin()) &&
         std::equal(colors.begin(), colors.begin() + count, other.colors.begin());
 }
@@ -462,100 +454,66 @@ Device::Device(bool demo, bool readOnly) : demo_(demo), readOnly_(readOnly), sim
 
 bool Device::fail(const wchar_t* message, DWORD code) {
     if (!error_[0]) {
-        if (code) text::write(error_, message, L" (Windows ", code, L")");
-        else wcscpy_s(error_, message);
+        if (code) text::write(error_, message, L" (код ", code, L")");
+        else text::write(error_, message);
     }
     return false;
 }
 
-bool Device::connect() {
-    GUID guid{};
-    HidD_GetHidGuid(&guid);
-    const HDEVINFO devices = SetupDiGetClassDevsW(&guid, nullptr, nullptr,
-                                                  DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
-    if (devices == INVALID_HANDLE_VALUE)
-        return fail(L"Не удалось перечислить HID-устройства", GetLastError());
-
-    DWORD openError = 0;
-    bool unsupportedReports = false;
-    for (DWORD i = 0; hid_ == INVALID_HANDLE_VALUE; ++i) {
-        SP_DEVICE_INTERFACE_DATA iface{};
-        iface.cbSize = sizeof(iface);
-        if (!SetupDiEnumDeviceInterfaces(devices, nullptr, &guid, i, &iface)) break;
-        alignas(SP_DEVICE_INTERFACE_DETAIL_DATA_W) Byte storage[4096]{};
-        auto* detail = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W*>(storage);
-        detail->cbSize = sizeof(*detail);
-        if (!SetupDiGetDeviceInterfaceDetailW(devices, &iface, detail, sizeof(storage),
-                                              nullptr, nullptr)) continue;
-
-        File query{CreateFileW(detail->DevicePath, 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                               nullptr, OPEN_EXISTING, 0, nullptr)};
-        if (query.handle == INVALID_HANDLE_VALUE) continue;
-        HIDD_ATTRIBUTES attributes{};
-        attributes.Size = sizeof(attributes);
-        if (!HidD_GetAttributes(query.handle, &attributes) || attributes.VendorID != vendor ||
-            attributes.ProductID != product) continue;
-        PHIDP_PREPARSED_DATA preparsed{};
-        if (!HidD_GetPreparsedData(query.handle, &preparsed)) continue;
-        HIDP_CAPS caps{};
-        const auto result = HidP_GetCaps(preparsed, &caps);
-        HidD_FreePreparsedData(preparsed);
-        if (result != HIDP_STATUS_SUCCESS || caps.UsagePage != usagePage || caps.Usage != usage)
-            continue;
-
-        inputSize_ = caps.InputReportByteLength;
-        outputSize_ = caps.OutputReportByteLength;
-        if (inputSize_ < Packet{}.size() || outputSize_ < Packet{}.size() ||
-            inputSize_ > maxReportSize || outputSize_ > maxReportSize) {
-            unsupportedReports = true;
+int diagnose() {
+    auto* list=hid_enumerate(vendor, product);
+    int rc=20;
+    std::set<std::string> paths;
+    std::cout<<"Phantom Nordic 0.2.1 | USB 3554:f5c4 | uid="<<getuid()<<"\n";
+    for(auto* p=list;p;p=p->next) {
+        if(!p->path || p->usage_page!=usagePage || p->usage!=usage) continue;
+        if(!paths.emplace(p->path).second) continue;
+        std::cout<<p->path<<" | FF02:0002 | interface="<<p->interface_number<<"\n";
+        // Only check open permissions. Never send reports during diagnostics.
+        int fd=open(p->path,O_RDWR|O_NONBLOCK|O_CLOEXEC);
+        if(fd<0) {
+            int code=errno;
+            std::cout<<"open: errno="<<code<<" ("<<std::strerror(code)<<")\n";
             continue;
         }
-        query.close();
-        hid_ = CreateFileW(detail->DevicePath, GENERIC_READ | GENERIC_WRITE,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
-                           FILE_FLAG_OVERLAPPED, nullptr);
-        if (hid_ == INVALID_HANDLE_VALUE) openError = GetLastError();
+        close(fd);
+        std::cout<<"open: OK\n";
+        auto* h=hid_open_path(p->path);
+        if(h){hid_close(h);std::cout<<"HIDAPI: OK\n";rc=0;}
+        else std::cout<<"HIDAPI: failed\n";
     }
-    SetupDiDestroyDeviceInfoList(devices);
-
-    if (hid_ == INVALID_HANDLE_VALUE) {
-        if (openError)
-            return fail(L"Не удалось открыть интерфейс. Закройте официальный софт Ardor", openError);
-        if (unsupportedReports) return fail(L"Донгл использует другой формат HID-отчётов");
-        return fail(L"Донгл 3554:F5C4 не найден. Проверьте подключение USB");
-    }
-    event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    return event_ || fail(L"Не удалось создать событие HID", GetLastError());
+    hid_free_enumeration(list);
+    if(paths.empty()) std::cout<<"No matching HID interface\n";
+    if(paths.size()>1){std::cout<<"Multiple receivers\n";return 20;}
+    return rc;
 }
 
-bool Device::transfer(bool sending, Byte* data, DWORD length, DWORD timeout, DWORD& done) {
-    OVERLAPPED operation{};
-    operation.hEvent = event_;
-    ResetEvent(event_);
-    done = 0;
-    const BOOL ready = sending ? WriteFile(hid_, data, length, nullptr, &operation)
-                               : ReadFile(hid_, data, length, nullptr, &operation);
-    if (!ready) {
-        const DWORD code = GetLastError();
-        if (code != ERROR_IO_PENDING)
-            return fail(sending ? L"Ошибка записи HID" : L"Ошибка чтения HID", code);
-        const DWORD waited = WaitForSingleObject(event_, timeout);
-        if (waited != WAIT_OBJECT_0) {
-            const DWORD waitError = waited == WAIT_FAILED ? GetLastError() : ERROR_TIMEOUT;
-            CancelIoEx(hid_, &operation);
-            // The kernel must release the stack OVERLAPPED and buffer before returning.
-            if (GetOverlappedResult(hid_, &operation, &done, TRUE)) return true;
-            const DWORD completionError = GetLastError();
-            if (waited == WAIT_TIMEOUT && !sending && completionError == ERROR_OPERATION_ABORTED) {
-                done = 0;
-                return true;
-            }
-            return fail(L"Не удалось завершить операцию HID",
-                        completionError == ERROR_OPERATION_ABORTED ? waitError : completionError);
-        }
+bool Device::connect() {
+    auto* list=hid_enumerate(vendor,product);
+    std::set<std::string> candidates;
+    for(auto* p=list;p;p=p->next)
+        if(p->path && p->usage_page==usagePage && p->usage==usage)
+            candidates.emplace(p->path);
+    hid_free_enumeration(list);
+    if(candidates.empty()) return fail(L"Ресивер 3554:f5c4 не найден. Проверьте подключение и права доступа к hidraw.");
+    if(candidates.size()!=1) return fail(L"Оставьте подключённым только один ресивер.");
+    hid_=hid_open_path(candidates.begin()->c_str());
+    if(!hid_) {
+        auto path=candidates.begin()->c_str();
+        std::wstring node(path,path+std::strlen(path));
+        const wchar_t* detail=hid_error(nullptr);
+        text::write(error_,L"Не удалось открыть ",node.c_str(),L". ",
+                    detail?detail:L"",L" Запустите phantom-nordic --diagnose");
+        return false;
     }
-    if (!GetOverlappedResult(hid_, &operation, &done, FALSE))
-        return fail(L"Не удалось завершить операцию HID", GetLastError());
+    inputSize_=outputSize_=Packet{}.size();
+    return true;
+}
+
+bool Device::transfer(bool sending,Byte* data,DWORD length,DWORD timeout,DWORD& done) {
+    int n=sending?hid_write(hid_,data,length):hid_read_timeout(hid_,data,length,timeout);
+    if(n<0) return fail(L"Ошибка обмена с ресивером.");
+    done=n;
     return true;
 }
 
@@ -632,7 +590,8 @@ bool Device::exchange(Byte command, int address, Byte* data, int length) {
     const int attempts = reset ? 1 : 3;
     for (int retry = 0; retry < attempts; ++retry) {
         if (retry > 0) Sleep(45);
-        HidD_FlushQueue(hid_);
+        std::array<Byte,maxReportSize> stale{};
+        for(int i=0;i<48 && hid_read_timeout(hid_,stale.data(),stale.size(),0)>0;++i) {}
         DWORD done{};
         if (mutates) writeStarted_ = true;
         if (!transfer(true, output.data(), outputSize_, 500, done)) return false;
@@ -860,7 +819,8 @@ bool Device::applyBatch(const Job& job) {
     if (next == current) return true;
     if (next.longRangeMode != current.longRangeMode && !current.longRangeSupported)
         return fail(L"Увеличенная дальность связи недоступна");
-    if (next.dongleLedMode != current.dongleLedMode &&
+    const bool ledChanged = next.dongleLedMode != current.dongleLedMode;
+    if (ledChanged &&
         (!current.dongleLedSupported || next.dongleLedMode < dongleLedConnHz ||
          next.dongleLedMode > dongleLedLowOnly))
         return fail(L"Недопустимый режим индикатора ресивера");
@@ -979,7 +939,7 @@ bool Device::applyBatch(const Job& job) {
             return fail(L"Ресивер не подтвердил изменение режима.");
         cachedLongRange_ = next.longRangeMode;
     }
-    if (next.dongleLedMode != current.dongleLedMode) {
+    if (ledChanged) {
         Byte payload[flashPayloadSize]{};
         payload[0] = static_cast<Byte>(next.dongleLedMode);
         std::copy(cachedDongleLedColors_.begin(), cachedDongleLedColors_.end(), payload + 1);
@@ -1021,14 +981,14 @@ void Device::run(Job& job) {
     job.error[0] = L'\0';
     if (readOnly_ && (job.operation == Operation::factoryReset || job.operation == Operation::applyBatch)) {
         fail(L"Запись EEPROM запрещена в режиме только чтения");
-        wcscpy_s(job.error, error_);
+        text::write(job.error, error_);
         return;
     }
     const int imageSize = static_cast<int>(job.image.size());
     Image backup{};
     if (job.operation == Operation::restore) {
         if (!loadBackup(job.path, backup)) {
-            wcscpy_s(job.error, L"Не удалось прочитать резервную копию. Требуется файл на 192 байта.");
+            text::write(job.error, L"Не удалось прочитать резервную копию. Требуется файл на 192 байта.");
             return;
         }
         if (const int button = invalidButton(backup)) {
@@ -1036,7 +996,7 @@ void Device::run(Job& job) {
             return;
         }
         if (!validBackup(backup)) {
-            wcscpy_s(job.error, L"Некорректная структура или контрольная сумма резервной копии EEPROM.");
+            text::write(job.error, L"Некорректная структура или контрольная сумма резервной копии EEPROM.");
             return;
         }
     }
@@ -1156,12 +1116,32 @@ void Device::run(Job& job) {
     job.successful = process();
     job.possiblyChanged = !job.successful && writeStarted_;
     if (!job.successful || !job.online) { hasCache_ = false; hasExtraCache_ = false; macrosReady_ = false; }
-    if (event_) { CloseHandle(event_); event_ = nullptr; }
-    if (hid_ != INVALID_HANDLE_VALUE) { CloseHandle(hid_); hid_ = INVALID_HANDLE_VALUE; }
-    if (!job.successful) wcscpy_s(job.error, error_);
+    if(hid_){hid_close(hid_);hid_=nullptr;}
+    if (!job.successful) text::write(job.error, error_);
 }
 
 int selfTest() {
+    {
+        Device test(true);
+        test.demoDongleLedColors_ = {1,2,3,4,5,6,7,8,9};
+        Job read{Operation::refresh};
+        test.run(read);
+        if (!read.successful) return 170;
+        const auto originalBytes = read.settings.dongleLedColors;
+        Job edit{Operation::applyBatch};
+        edit.targetSettings = edit.baseSettings = read.settings;
+        edit.targetSettings.dongleLedColors.fill(0);
+        test.run(edit);
+        if (!edit.successful || test.demoWrites_ != 0) return 172;
+        edit.targetSettings.buttons[3]=defaultButtonBinding(4);
+        edit.targetSettings.dongleLedMode=dongleLedLowOnly;
+        test.run(edit);
+        test.run(read);
+        if (!edit.successful || !read.successful ||
+            read.settings.dongleLedColors != originalBytes ||
+            read.settings.dongleLedMode != dongleLedLowOnly ||
+            read.settings.buttons != edit.targetSettings.buttons) return 171;
+    }
     {
         Device test(true);
         Job read{Operation::refresh};
@@ -1453,13 +1433,14 @@ int selfTest() {
 
     Image fileImage{};
     {
-        wchar_t temporaryDirectory[MAX_PATH]{};
         Job backup{Operation::backup};
-        const DWORD directoryLength = GetTempPathW(MAX_PATH, temporaryDirectory);
-        if (!directoryLength || directoryLength >= MAX_PATH ||
-            !GetTempFileNameW(temporaryDirectory, L"ard", 0, backup.path)) return 16;
+        char tmp[]="/tmp/phantom-XXXXXX";
+        int fd=mkstemp(tmp);
+        if(fd<0) return 16;
+        close(fd);
+        backup.path=tmp;
         Job wrongSize{Operation::restore};
-        wcscpy_s(wrongSize.path, backup.path);
+        wrongSize.path=backup.path;
         device.run(wrongSize);
         device.run(backup);
         const bool saved = backup.successful && loadBackup(backup.path, fileImage) &&
@@ -1472,15 +1453,15 @@ int selfTest() {
         Job select{Operation::setting, activeStage, 1};
         device.run(select);
         Job restore{Operation::restore};
-        wcscpy_s(restore.path, backup.path);
+        restore.path=backup.path;
         device.run(restore);
         Image corrupted = fileImage;
         corrupted[activeStage + 1] ^= 1;
         const bool corruptedSaved = saveBackup(backup.path, corrupted);
         Job corruptRestore{Operation::restore};
-        wcscpy_s(corruptRestore.path, backup.path);
+        corruptRestore.path=backup.path;
         device.run(corruptRestore);
-        DeleteFileW(backup.path);
+        unlink(backup.path.c_str());
         if (!saved) return 17;
         if (!edit.successful || !grow.successful || !select.successful ||
             !restore.successful || restore.image != fileImage ||

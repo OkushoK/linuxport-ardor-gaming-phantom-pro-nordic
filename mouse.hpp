@@ -1,11 +1,15 @@
 #pragma once
 
-#include <windows.h>
+#include <hidapi/hidapi.h>
+#include <string>
+#include <cstddef>
 #include <array>
 #include <cstdint>
 
 namespace mouse {
 
+using COLORREF = uint32_t;
+using DWORD = uint32_t;
 using Byte = unsigned char;
 using Image = std::array<Byte, 192>;
 constexpr int slots = 8;
@@ -84,7 +88,7 @@ enum class Operation { refresh, battery, setting, backup, restore, factoryReset,
 struct Job {
     Operation operation{};
     int address{}, value{};
-    wchar_t path[MAX_PATH]{};
+    std::string path;
     bool loadMacros{true}, macrosReady{};
     bool forceFullRead{}, followActiveStage{true};
     bool online{}, charging{}, hasImage{}, successful{}, possiblyChanged{};
@@ -146,13 +150,13 @@ private:
     std::array<MacroSlot, macroSlots> cachedMacros_{};
     bool hasCache_{};
     bool hasExtraCache_{};
-    HANDLE hid_{INVALID_HANDLE_VALUE};
-    HANDLE event_{};
+    hid_device* hid_{};
     DWORD inputSize_{}, outputSize_{};
     bool writeStarted_{};
     wchar_t error_[256]{};
 };
 
+int diagnose();
 int selfTest();
 
 } // namespace mouse

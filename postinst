@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+[ "$1" = configure ] || exit 0
+[ -S /run/udev/control ] || exit 0
+if ! udevadm control --reload-rules; then
+    echo "Phantom Nordic: reload udev rules and reconnect the receiver." >&2
+    exit 0
+fi
+for node in /sys/class/hidraw/hidraw*; do
+    [ -r "$node/device/uevent" ] || continue
+    grep -qi '^HID_ID=0003:00003554:0000F5C4$' "$node/device/uevent" || continue
+    udevadm trigger --action=change --settle "$node" ||
+        echo "Phantom Nordic: reconnect the USB receiver." >&2
+done
+exit 0

@@ -1,0 +1,20 @@
+[Desktop Entry]
+Type=Application
+Name=Phantom Pro Nordic
+Comment=Configure the Ardor Gaming mouse
+Comment[ru]=Настроить мышь Ardor Gaming
+Exec=phantom-nordic
+Icon=input-mouse
+Categories=Settings;HardwareSettings;GTK;
+Terminal=false
+Actions=Demo;Reader;
+
+[Desktop Action Demo]
+Name=Demo
+Name[ru]=Деморежим
+Exec=phantom-nordic --demo
+
+[Desktop Action Reader]
+Name=Read only
+Name[ru]=Только чтение
+Exec=phantom-nordic --read-only

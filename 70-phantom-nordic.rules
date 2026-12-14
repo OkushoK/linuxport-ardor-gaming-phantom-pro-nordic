@@ -1,0 +1,2 @@
+# CompX 4K receiver. Grant access to the active local desktop session.
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3554", ATTRS{idProduct}=="f5c4", TAG+="uaccess"
